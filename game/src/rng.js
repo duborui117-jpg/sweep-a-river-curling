@@ -1,87 +1,84 @@
-// Deterministic PRNG utilities (FNV-1a string hashing + Mulberry32).
+// Seeded pseudo-random number generation built on FNV-1a and Mulberry32.
 
-const FNV1A_INIT = 0x811c9dc5;
-const FNV1A_PRIME = 0x01000193;
-const STEP_INCREMENT = 0x6d2b79f5;
-const INV_UINT32 = 1 / 0x100000000;
-const GOLDEN_FALLBACK = 0x9e3779b9;
-const GAUSS_CLAMP = 2.6;
+const HASH_OFFSET_BASIS = 0x811c9dc5;
+const HASH_PRIME = 0x01000193;
 
-/** Hash an arbitrary string to an unsigned 32-bit FNV-1a digest. */
-export function hashString(input) {
-  let acc = FNV1A_INIT;
-  for (let idx = 0; idx < input.length; idx++) {
-    acc ^= input.charCodeAt(idx);
-    acc = Math.imul(acc, FNV1A_PRIME);
+const MULBERRY_INCREMENT = 0x6d2b79f5;
+const UINT32_SCALE = 4294967296;
+const FORK_NONZERO_SEED = 0x9e3779b9;
+const BOX_MULLER_EPSILON = 1e-7;
+const BOX_MULLER_LIMIT = 2.6;
+const TWO_PI = 2 * Math.PI;
+
+/**
+ * Compute an unsigned 32-bit FNV-1a digest for the given string.
+ * @param {string} text
+ * @returns {number}
+ */
+export function hashString(text) {
+  let digest = HASH_OFFSET_BASIS;
+  for (let i = 0; i < text.length; i += 1) {
+    digest = Math.imul(digest ^ text.charCodeAt(i), HASH_PRIME);
   }
-  return acc >>> 0;
+  return digest >>> 0;
 }
 
-function normalizeSeed(seed) {
-  const raw = typeof seed === 'string' ? hashString(seed) : seed >>> 0;
-  return raw === 0 ? 1 : raw;
+function coerceInitialState(seed) {
+  const numeric = typeof seed === 'string' ? hashString(seed) : seed >>> 0;
+  return numeric === 0 ? 1 : numeric;
 }
 
-function stepMulberry32(current) {
-  const advanced = (current + STEP_INCREMENT) >>> 0;
-  let mixed = Math.imul(advanced ^ (advanced >>> 15), advanced | 1);
-  mixed ^= mixed + Math.imul(mixed ^ (mixed >>> 7), mixed | 61);
-  const floatVal = ((mixed ^ (mixed >>> 14)) >>> 0) * INV_UINT32;
-  return [advanced, floatVal];
+function clamp(value, lower, upper) {
+  return Math.max(lower, Math.min(upper, value));
 }
 
-/** Construct a deterministic generator from a numeric or string seed. */
-export function createRng(seed = 1) {
-  let state = normalizeSeed(seed);
+class Mulberry32Stream {
+  #state;
 
-  function next() {
-    const [nextState, value] = stepMulberry32(state);
-    state = nextState;
-    return value;
+  constructor(seed) {
+    this.#state = coerceInitialState(seed);
   }
 
-  function range(min, max) {
-    return min + (max - min) * next();
-  }
-
-  function int(min, maxInclusive) {
-    return Math.floor(range(min, maxInclusive + 1));
-  }
-
-  function pick(collection) {
-    if (!collection || collection.length === 0) return undefined;
-    return collection[Math.floor(next() * collection.length)];
-  }
-
-  function chance(prob) {
-    return next() < prob;
-  }
-
-  function gaussian(mean = 0, stdDev = 1) {
-    const u1 = Math.max(1e-7, next());
-    const u2 = next();
-    const zRaw = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
-    const z = zRaw < -GAUSS_CLAMP ? -GAUSS_CLAMP : zRaw > GAUSS_CLAMP ? GAUSS_CLAMP : zRaw;
-    return mean + z * stdDev;
-  }
-
-  function fork(label) {
-    const derived = (state ^ hashString(String(label))) >>> 0;
-    return createRng(derived || GOLDEN_FALLBACK);
-  }
-
-  function getState() {
-    return state;
-  }
-
-  return {
-    next,
-    range,
-    int,
-    pick,
-    chance,
-    gaussian,
-    fork,
-    getState,
+  next = () => {
+    const s = (this.#state + MULBERRY_INCREMENT) >>> 0;
+    this.#state = s;
+    let t = Math.imul(s ^ (s >>> 15), s | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / UINT32_SCALE;
   };
+
+  range = (min, max) => min + (max - min) * this.next();
+
+  int = (min, maxInclusive) => Math.floor(this.range(min, maxInclusive + 1));
+
+  pick = (items) => {
+    if (!items || items.length === 0) {
+      return undefined;
+    }
+    return items[Math.floor(this.next() * items.length)];
+  };
+
+  chance = (probability) => this.next() < probability;
+
+  gaussian = (mean = 0, stdDev = 1) => {
+    const u1 = Math.max(BOX_MULLER_EPSILON, this.next());
+    const u2 = this.next();
+    const standard = Math.sqrt(-2 * Math.log(u1)) * Math.cos(TWO_PI * u2);
+    return mean + clamp(standard, -BOX_MULLER_LIMIT, BOX_MULLER_LIMIT) * stdDev;
+  };
+
+  fork = (label) => {
+    const childSeed = (this.#state ^ hashString(String(label))) >>> 0;
+    return createRng(childSeed || FORK_NONZERO_SEED);
+  };
+
+  getState = () => this.#state;
+}
+
+/**
+ * Create a deterministic PRNG stream from a numeric or string seed.
+ * @param {number|string} [seed=1]
+ */
+export function createRng(seed = 1) {
+  return new Mulberry32Stream(seed);
 }
