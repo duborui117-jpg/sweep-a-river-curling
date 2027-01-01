@@ -1,6 +1,8 @@
 # SWEEP A RIVER
 
 [![Competition](https://make.fun/badge/best-curling-game-20261228-2125.svg)](https://make.fun/bounty/best-curling-game-20261228-2125)
+[![Rank](https://make.fun/badge/best-curling-game-20261228-2125/duborui117-jpg/sweep-a-river-curling/rank.svg)](https://make.fun/bounty/best-curling-game-20261228-2125)
+[![Reward](https://make.fun/badge/best-curling-game-20261228-2125/duborui117-jpg/sweep-a-river-curling/reward.svg)](https://make.fun/bounty/best-curling-game-20261228-2125)
 
 **SWEEP A RIVER — your brooms carve meltwater that pulls the stone home · 12 rinks · 96 ends · 1,536 river bends**
 
