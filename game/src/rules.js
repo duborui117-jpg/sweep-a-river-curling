@@ -1,12 +1,17 @@
-// Full Curling Rules & Match State Engine ("SWEEP A RIVER"):
-// 8 ends (+ extra end on tie), 8 stones per team (16/end), alternating throws,
-// Hammer advantage (non-scoring team gets hammer; blank end keeps hammer),
-// Hog-line removal, 5-rock Free Guard Zone (FGZ) protection & restore,
-// House biting & brass-caliper scoring, and persistent meltwater river channels
-// that stay vivid all end and fade slowly between ends.
-// Pure logic module (no DOM).
+// Match rules: ends, hammer, hog line, free guard zone, scoring.
+//
+// A match is 8 ends (plus extra ends while tied), 8 stones per team
+// per end, throws alternating. This module owns the state transitions
+// around each throw — launch bookkeeping, rule enforcement once the
+// stones stop, end scoring, hammer rotation — and the consequence
+// banners that narrate what the physics just did. It is pure logic:
+// no DOM, no rendering, and the river channels it carries between
+// ends are handed to river.js for fading.
+//
+// Phase flow: 'aiming' → 'sliding' → 'aiming' … → 'end_scored' →
+// 'aiming' (next end) or 'match_over'.
 
-import { RIVER_CONFIG, RULES_CONFIG, SHEET, TEAMS } from './config.js';
+import { RULES_CONFIG, SHEET, TEAMS } from './config.js';
 import { getEndProfile, getRink } from './campaign.js';
 import { fadeRiverBetweenEnds, finalizeActiveRiverCarve } from './river.js';
 import { getEffectiveIceParams } from './physics.js';
@@ -15,23 +20,32 @@ export function otherTeam(team) {
   return team === TEAMS.PLAYER ? TEAMS.RIVAL : TEAMS.PLAYER;
 }
 
+/** Straight-line distance from a stone's centre to the pin. */
 export function distanceToButton(stone) {
   return Math.hypot(stone.x - SHEET.TEE_X, stone.y - SHEET.CENTER_Y);
 }
 
-// Standard curling: a stone counts as in the house if any part of its base bites the 12ft ring.
+/**
+ * In the house: any part of the stone's base bites the 12-foot ring.
+ * Out-of-play stones never count, wherever they came to rest.
+ */
 export function isBitingHouse(stone) {
-  if (!stone.inPlay) return false;
-  return distanceToButton(stone) <= SHEET.HOUSE_12FT_R + stone.radius;
+  return stone.inPlay
+    && distanceToButton(stone) <= SHEET.HOUSE_12FT_R + stone.radius;
 }
 
+/** Guard position: between far hog line and tee, outside the house. */
 export function isGuardPosition(stone) {
   if (!stone.inPlay) return false;
   if (stone.x <= SHEET.FAR_HOG_X || stone.x >= SHEET.TEE_X) return false;
   return !isBitingHouse(stone);
 }
 
-// Free Guard Zone: completely past far hog line, in front of tee line, and NOT biting the house.
+/**
+ * Free Guard Zone: fully past the far hog line (the whole stone, not
+ * just its centre), in front of the tee line, and not biting the
+ * house. Guards here are protected for the first five throws.
+ */
 export function isInFreeGuardZone(stone) {
   if (!stone.inPlay) return false;
   if (stone.x - stone.radius <= SHEET.FAR_HOG_X) return false;
@@ -39,83 +53,65 @@ export function isInFreeGuardZone(stone) {
   return !isBitingHouse(stone);
 }
 
+/** Refresh the cached zone flags renderers and AI read every frame. */
 export function updateStoneZoneFlags(stones) {
-  for (let i = 0; i < stones.length; i++) {
-    const s = stones[i];
-    if (!s.inPlay) {
-      s.bitingHouse = false;
-      s.isGuard = false;
-      continue;
-    }
-    s.bitingHouse = isBitingHouse(s);
-    s.isGuard = isGuardPosition(s);
+  for (const stone of stones) {
+    stone.bitingHouse = isBitingHouse(stone);
+    stone.isGuard = stone.inPlay && isGuardPosition(stone);
   }
 }
 
-// Evaluate current house standings & exact caliper rankings (12ft diameter = 6.0ft radius).
+/**
+ * Rank the house and count the score. Only the team holding shot rock
+ * scores, one point per stone closer than the opponent's best.
+ * Distances are also expressed in feet for the caliper readout
+ * (12-foot ring = 6.0 ft radius).
+ */
 export function scoreHouse(stones) {
-  const houseStones = [];
-  for (let i = 0; i < stones.length; i++) {
-    const s = stones[i];
-    if (!s.inPlay) continue;
-    const dist = distanceToButton(s);
-    if (dist <= SHEET.HOUSE_12FT_R + s.radius) {
-      houseStones.push({
-        stone: s,
-        team: s.team,
-        dist,
-        feet: (dist / SHEET.HOUSE_12FT_R) * 6.0,
-      });
-    }
+  const ranked = stones
+    .filter((stone) => stone.inPlay)
+    .map((stone) => ({ stone, team: stone.team, dist: distanceToButton(stone) }))
+    .filter((entry) => entry.dist <= SHEET.HOUSE_12FT_R + entry.stone.radius)
+    .map((entry) => ({ ...entry, feet: (entry.dist / SHEET.HOUSE_12FT_R) * 6 }))
+    .sort((a, b) => a.dist - b.dist);
+
+  const closestByTeam = {
+    [TEAMS.PLAYER]: Infinity,
+    [TEAMS.RIVAL]: Infinity,
+  };
+  for (const entry of ranked) {
+    closestByTeam[entry.team] = Math.min(closestByTeam[entry.team], entry.dist);
   }
 
-  houseStones.sort((a, b) => a.dist - b.dist);
-
-  if (houseStones.length === 0) {
-    return {
-      winner: null,
-      points: 0,
-      ranked: [],
-      scoringStones: [],
-      closestByTeam: { [TEAMS.PLAYER]: Infinity, [TEAMS.RIVAL]: Infinity },
-    };
+  if (ranked.length === 0) {
+    return { winner: null, points: 0, ranked, scoringStones: [], closestByTeam };
   }
-
-  const winner = houseStones[0].team;
-  let points = 0;
+  const winner = ranked[0].team;
   const scoringStones = [];
-  for (let i = 0; i < houseStones.length; i++) {
-    if (houseStones[i].team === winner) {
-      points++;
-      scoringStones.push(houseStones[i]);
-    } else {
-      break;
-    }
+  for (const entry of ranked) {
+    if (entry.team !== winner) break;
+    scoringStones.push(entry);
   }
-
-  let bestPlayer = Infinity;
-  let bestRival = Infinity;
-  for (let i = 0; i < houseStones.length; i++) {
-    const item = houseStones[i];
-    if (item.team === TEAMS.PLAYER && item.dist < bestPlayer) bestPlayer = item.dist;
-    if (item.team === TEAMS.RIVAL && item.dist < bestRival) bestRival = item.dist;
-  }
-
   return {
     winner,
-    points,
-    ranked: houseStones,
+    points: scoringStones.length,
+    ranked,
     scoringStones,
-    closestByTeam: { [TEAMS.PLAYER]: bestPlayer, [TEAMS.RIVAL]: bestRival },
+    closestByTeam,
   };
 }
 
-// Create a fresh full 8-end curling match on a campaign rink.
+function banner(text, subtext, tone, timer) {
+  return { text, subtext, tone, timer };
+}
+
+/** Fresh match on a campaign rink, ready for the first throw. */
 export function createMatchState(rinkIndex = 0, options = {}) {
   const rink = getRink(rinkIndex);
-  // On Rink 1 (index 0), Rival holds initial hammer so Player throws immediately on frame 1.
-  const startHammer =
-    options.startHammer ?? (rinkIndex % 2 === 0 ? TEAMS.RIVAL : TEAMS.PLAYER);
+  // Even rinks give the rival first hammer so the player throws first;
+  // odd rinks flip it. Callers may force either via options.
+  const hammerTeam = options.startHammer
+    ?? (rinkIndex % 2 === 0 ? TEAMS.RIVAL : TEAMS.PLAYER);
   const endProfile = getEndProfile(rinkIndex, 1);
 
   return {
@@ -127,344 +123,381 @@ export function createMatchState(rinkIndex = 0, options = {}) {
     endProfile,
     iceParams: getEffectiveIceParams(rink, endProfile),
 
-    hammerTeam: startHammer,
-    currentTeam: otherTeam(startHammer),
+    hammerTeam,
+    currentTeam: otherTeam(hammerTeam),
     throwsCompleted: 0,
     stonesRemaining: {
       [TEAMS.PLAYER]: RULES_CONFIG.STONES_PER_TEAM,
       [TEAMS.RIVAL]: RULES_CONFIG.STONES_PER_TEAM,
     },
-
-    scores: {
-      [TEAMS.PLAYER]: 0,
-      [TEAMS.RIVAL]: 0,
-    },
+    scores: { [TEAMS.PLAYER]: 0, [TEAMS.RIVAL]: 0 },
     endScores: [],
 
     stones: [],
     riverChannels: [],
     brushTrails: [],
     fgzSnapshot: null,
-    phase: 'aiming', // 'aiming' | 'sliding' | 'end_scored' | 'match_over'
+    phase: 'aiming',
     lastEndResult: null,
     matchWinner: null,
 
-    banner: {
-      text: `${rink.name} · SWEEP TO CARVE YOUR RIVER`,
-      subtext: `End 1 · ${startHammer === TEAMS.PLAYER ? 'You hold Hammer' : 'Rival holds Hammer'} · Hold Space while sliding to melt a steering channel`,
-      tone: 'river',
-      timer: 5.0,
-    },
+    banner: banner(
+      `${rink.name} · SWEEP TO CARVE YOUR RIVER`,
+      `End 1 · ${hammerTeam === TEAMS.PLAYER ? 'You hold Hammer' : 'Rival holds Hammer'}`
+        + ' · Hold Space while sliding to melt a steering channel',
+      'river',
+      5.0,
+    ),
   };
 }
 
+/**
+ * Snapshot protected opponent guards before a throw, so a violation
+ * can restore them exactly. No protection once the FGZ window closes.
+ */
 export function captureFgzSnapshot(match) {
   if (match.throwsCompleted >= RULES_CONFIG.FGZ_PROTECTED_THROWS) {
     match.fgzSnapshot = null;
     return null;
   }
   const opponent = otherTeam(match.currentTeam);
-  const protectedStones = [];
-  for (let i = 0; i < match.stones.length; i++) {
-    const s = match.stones[i];
-    if (s.inPlay && s.team === opponent && isInFreeGuardZone(s)) {
-      protectedStones.push({
-        id: s.id,
-        x: s.x,
-        y: s.y,
-        angle: s.angle,
-      });
-    }
-  }
   match.fgzSnapshot = {
     throwIndex: match.throwsCompleted,
     thrower: match.currentTeam,
-    protectedStones,
+    protectedStones: match.stones
+      .filter((s) => s.inPlay && s.team === opponent && isInFreeGuardZone(s))
+      .map((s) => ({ id: s.id, x: s.x, y: s.y, angle: s.angle })),
   };
   return match.fgzSnapshot;
 }
 
+/** Bookkeeping at launch: snapshot guards, count the stone, slide. */
 export function registerThrowLaunch(match, shooterStone) {
   captureFgzSnapshot(match);
   match.stones.push(shooterStone);
-  match.stonesRemaining[match.currentTeam] = Math.max(
-    0,
-    match.stonesRemaining[match.currentTeam] - 1
-  );
+  const team = match.currentTeam;
+  match.stonesRemaining[team] = Math.max(0, match.stonesRemaining[team] - 1);
   match.phase = 'sliding';
 }
 
-// Finalize a throw once all stones stop sliding:
-// 1) Finalize any freshly carved meltwater channel
-// 2) Enforce far hog-line rule & 5-rock Free Guard Zone
-// 3) Announce dramatic river-pull / takeout consequences
-// 4) Either score the end or alternate to the next thrower
+// --- throw finalization steps -------------------------------------------
+
+/** Far hog line: a stone that never reaches it (and hit nothing) goes. */
+function enforceHogLine(shooter, events) {
+  if (!shooter?.inPlay || shooter.hitInPlay) return null;
+  if (shooter.x - shooter.radius > SHEET.FAR_HOG_X) return null;
+  shooter.inPlay = false;
+  shooter.removedReason = 'hog_line';
+  events.push({ type: 'hog_line', stoneId: shooter.id });
+  return banner(
+    'HOGGED STONE — SHORT OF FAR HOG LINE',
+    'Dry ice grabbed it early — add weight or sweep a meltwater river!',
+    'warn',
+    4.2,
+  );
+}
+
+/**
+ * Five-rock rule: if a protected guard was knocked out, put every
+ * displaced guard back and remove the shooter's stone instead.
+ */
+function enforceFreeGuardZone(match, shooter, events) {
+  const snapshot = match.fgzSnapshot;
+  match.fgzSnapshot = null;
+  if (!snapshot?.protectedStones.length) return null;
+
+  let restoredAny = false;
+  for (const saved of snapshot.protectedStones) {
+    const stone = match.stones.find((s) => s.id === saved.id);
+    if (stone && !stone.inPlay) {
+      Object.assign(stone, {
+        inPlay: true,
+        x: saved.x,
+        y: saved.y,
+        vx: 0,
+        vy: 0,
+        angle: saved.angle,
+        removedReason: null,
+      });
+      restoredAny = true;
+    }
+  }
+  if (!restoredAny || !shooter) return null;
+
+  shooter.inPlay = false;
+  shooter.removedReason = 'fgz_violation';
+  events.push({ type: 'fgz_violation' });
+  return banner(
+    'FREE GUARD ZONE — GUARD RESTORED!',
+    'First 5 stones cannot knock opponent guards out of play',
+    'warn',
+    4.2,
+  );
+}
+
+/** Brush foam fades between throws; the carved river does not. */
+function fadeBrushTrails(match) {
+  for (const trail of match.brushTrails) trail.alpha *= 0.65;
+  match.brushTrails = match.brushTrails.filter((t) => t.alpha > 0.16);
+}
+
+/**
+ * Pick the celebration/warning banner for what just happened, in
+ * priority order: takeouts, then big river pulls, then a fresh carve.
+ * Returns null when nothing dramatic occurred.
+ */
+function consequenceBanner(shooter, collisionSummary) {
+  const pull = shooter ? shooter.maxRiverPullMeters : 0;
+  const removed = collisionSummary?.removedOppCount ?? 0;
+
+  if (removed >= 2) {
+    return banner(
+      pull >= 0.5
+        ? `RIVER DOUBLE TAKEOUT — ${pull.toFixed(1)}m PULL!`
+        : 'DOUBLE TAKEOUT — HOUSE CLEARED!',
+      'Two opponent stones blasted out of play in one shot',
+      'action',
+      4.2,
+    );
+  }
+  if (removed >= 1) {
+    const riverFed = pull >= 0.45;
+    return banner(
+      riverFed
+        ? `RIVER-FED TAKEOUT (${pull.toFixed(1)}m PULL) — TARGET OUT!`
+        : 'CLEAN TAKEOUT — RIVAL ROCK CLEARED!',
+      riverFed
+        ? 'Meltwater current bent the rock straight into the strike'
+        : 'Sharp granite contact opens the house',
+      'action',
+      4.2,
+    );
+  }
+
+  if (shooter?.inPlay && pull >= 0.65) {
+    const dist = distanceToButton(shooter);
+    if (dist <= SHEET.BUTTON_R * 1.45) {
+      return banner(
+        `THE RIVER PULLED IT ${pull.toFixed(1)}m — ON THE BUTTON!`,
+        'Low-friction meltwater steered the stone straight to the pin',
+        'river',
+        4.2,
+      );
+    }
+    if (dist <= SHEET.HOUSE_4FT_R + shooter.radius * 0.5) {
+      return banner(
+        `THE RIVER PULLED IT ${pull.toFixed(1)}m — INTO THE FOUR-FOOT!`,
+        'Channel current bent the line deep into scoring territory',
+        'river',
+        4.2,
+      );
+    }
+    if (shooter.riverTeam && shooter.riverTeam !== shooter.team) {
+      return banner(
+        `RIVAL RIVER PULLED IT ${pull.toFixed(1)}m!`,
+        'Caught in the opponent meltwater channel — watch the cross-current',
+        'warn',
+        4.2,
+      );
+    }
+    return banner(
+      `MELTWATER PULLED IT ${pull.toFixed(1)}m!`,
+      'Carved river channels persist all end for both teams',
+      'river',
+      4.2,
+    );
+  }
+
+  if (collisionSummary?.carvedNewRiver) {
+    return banner(
+      'MELTWATER RIVER CARVED — STEERS LATER STONES!',
+      'Low-friction channel stays active all end (both teams can ride it)',
+      'river',
+      4.2,
+    );
+  }
+  return null;
+}
+
+/** Callout when the next throw is the hammer stone of the end. */
+function hammerCallout(match, existing) {
+  const isFinalEnd = match.endNumber >= match.totalEnds;
+  const tied = match.scores[TEAMS.PLAYER] === match.scores[TEAMS.RIVAL];
+  if (isFinalEnd && tied) {
+    // Overrides even a takeout banner: the match is on this stone.
+    return banner(
+      `END ${match.endNumber} TIED — RIDE THE RIVER WITH HAMMER!`,
+      `${match.hammerTeam === TEAMS.PLAYER ? 'YOUR' : 'RIVAL'} FINAL STONE FOR THE MATCH`,
+      'hammer',
+      4.2,
+    );
+  }
+  if (existing) return existing;
+  return banner(
+    `HAMMER STONE — LAST ROCK OF END ${match.endNumber}`,
+    `${match.hammerTeam === TEAMS.PLAYER ? 'Scarlet' : 'Gold'} holds final shot advantage`,
+    'hammer',
+    4.2,
+  );
+}
+
+/**
+ * Settle a throw once every stone has stopped: finish the river
+ * carve, enforce hog line and FGZ, narrate, then either score the
+ * end or hand over to the other team.
+ */
 export function finalizeThrow(match, shooterStone, collisionSummary = null) {
   const events = [];
-  let bannerText = null;
-  let bannerSub = null;
-  let bannerTone = 'normal';
-
   if (shooterStone) {
     finalizeActiveRiverCarve(match.riverChannels, shooterStone.id);
   }
 
-  // 1. Far hog-line enforcement.
-  if (
-    shooterStone &&
-    shooterStone.inPlay &&
-    !shooterStone.hitInPlay &&
-    shooterStone.x - shooterStone.radius <= SHEET.FAR_HOG_X
-  ) {
-    shooterStone.inPlay = false;
-    shooterStone.removedReason = 'hog_line';
-    events.push({ type: 'hog_line', stoneId: shooterStone.id });
-    bannerText = 'HOGGED STONE — SHORT OF FAR HOG LINE';
-    bannerSub = 'Dry ice grabbed it early — add weight or sweep a meltwater river!';
-    bannerTone = 'warn';
-  }
+  let announcement = enforceHogLine(shooterStone, events);
+  announcement = enforceFreeGuardZone(match, shooterStone, events) ?? announcement;
 
-  // 2. 5-rock Free Guard Zone enforcement.
-  let fgzRestored = false;
-  if (match.fgzSnapshot && match.fgzSnapshot.protectedStones.length > 0) {
-    for (let i = 0; i < match.fgzSnapshot.protectedStones.length; i++) {
-      const snap = match.fgzSnapshot.protectedStones[i];
-      const stone = match.stones.find((s) => s.id === snap.id);
-      if (stone && !stone.inPlay) {
-        stone.inPlay = true;
-        stone.x = snap.x;
-        stone.y = snap.y;
-        stone.vx = 0;
-        stone.vy = 0;
-        stone.angle = snap.angle;
-        stone.removedReason = null;
-        fgzRestored = true;
-      }
-    }
-    if (fgzRestored && shooterStone) {
-      shooterStone.inPlay = false;
-      shooterStone.removedReason = 'fgz_violation';
-      events.push({ type: 'fgz_violation' });
-      bannerText = 'FREE GUARD ZONE — GUARD RESTORED!';
-      bannerSub = 'First 5 stones cannot knock opponent guards out of play';
-      bannerTone = 'warn';
-    }
-  }
-  match.fgzSnapshot = null;
-
-  if (shooterStone) {
-    shooterStone.isShooter = false;
-  }
-
-  match.throwsCompleted++;
+  if (shooterStone) shooterStone.isShooter = false;
+  match.throwsCompleted += 1;
   updateStoneZoneFlags(match.stones);
+  fadeBrushTrails(match);
 
-  // Fade surface brush foam gently while keeping the carved blue river channel persistent all end!
-  for (let i = 0; i < match.brushTrails.length; i++) {
-    match.brushTrails[i].alpha *= 0.65;
-  }
-  match.brushTrails = match.brushTrails.filter((b) => b.alpha > 0.16);
+  announcement ??= consequenceBanner(shooterStone, collisionSummary);
 
-  // 3. Consequence banners celebrating real physics events (river pull, takeouts, new channels).
-  const pullM = shooterStone ? shooterStone.maxRiverPullMeters : 0;
-  const distBtn = shooterStone && shooterStone.inPlay ? distanceToButton(shooterStone) : Infinity;
-
-  if (!bannerText && collisionSummary) {
-    if (collisionSummary.removedOppCount >= 2) {
-      bannerText = pullM >= 0.5
-        ? `RIVER DOUBLE TAKEOUT — ${pullM.toFixed(1)}m PULL!`
-        : 'DOUBLE TAKEOUT — HOUSE CLEARED!';
-      bannerSub = 'Two opponent stones blasted out of play in one shot';
-      bannerTone = 'action';
-    } else if (collisionSummary.removedOppCount >= 1) {
-      bannerText = pullM >= 0.45
-        ? `RIVER-FED TAKEOUT (${pullM.toFixed(1)}m PULL) — TARGET OUT!`
-        : 'CLEAN TAKEOUT — RIVAL ROCK CLEARED!';
-      bannerSub =
-        pullM >= 0.45
-          ? 'Meltwater current bent the rock straight into the strike'
-          : 'Sharp granite contact opens the house';
-      bannerTone = 'action';
-    }
-  }
-
-  if (!bannerText && shooterStone && shooterStone.inPlay && pullM >= 0.65) {
-    if (distBtn <= SHEET.BUTTON_R * 1.45) {
-      bannerText = `THE RIVER PULLED IT ${pullM.toFixed(1)}m — ON THE BUTTON!`;
-      bannerSub = 'Low-friction meltwater steered the stone straight to the pin';
-      bannerTone = 'river';
-    } else if (distBtn <= SHEET.HOUSE_4FT_R + shooterStone.radius * 0.5) {
-      bannerText = `THE RIVER PULLED IT ${pullM.toFixed(1)}m — INTO THE FOUR-FOOT!`;
-      bannerSub = 'Channel current bent the line deep into scoring territory';
-      bannerTone = 'river';
-    } else if (shooterStone.riverTeam && shooterStone.riverTeam !== shooterStone.team) {
-      bannerText = `RIVAL RIVER PULLED IT ${pullM.toFixed(1)}m!`;
-      bannerSub = 'Caught in the opponent meltwater channel — watch the cross-current';
-      bannerTone = 'warn';
-    } else {
-      bannerText = `MELTWATER PULLED IT ${pullM.toFixed(1)}m!`;
-      bannerSub = 'Carved river channels persist all end for both teams';
-      bannerTone = 'river';
-    }
-  } else if (!bannerText && collisionSummary && collisionSummary.carvedNewRiver) {
-    bannerText = 'MELTWATER RIVER CARVED — STEERS LATER STONES!';
-    bannerSub = 'Low-friction channel stays active all end (both teams can ride it)';
-    bannerTone = 'river';
-  }
-
-  // 4. Check if all 16 stones of the end have been thrown.
   if (match.throwsCompleted >= RULES_CONFIG.THROWS_PER_END) {
-    const result = concludeEnd(match);
-    return { endFinished: true, endResult: result, events };
+    return { endFinished: true, endResult: concludeEnd(match), events };
   }
 
-  // Alternate active throwing team.
   match.currentTeam = otherTeam(match.currentTeam);
-
-  // Final hammer stone callout.
   if (match.throwsCompleted === RULES_CONFIG.THROWS_PER_END - 1) {
-    const isFinalEnd = match.endNumber >= match.totalEnds;
-    const tied = match.scores[TEAMS.PLAYER] === match.scores[TEAMS.RIVAL];
-    if (isFinalEnd && tied) {
-      bannerText = `END ${match.endNumber} TIED — RIDE THE RIVER WITH HAMMER!`;
-      bannerSub = `${match.hammerTeam === TEAMS.PLAYER ? 'YOUR' : 'RIVAL'} FINAL STONE FOR THE MATCH`;
-      bannerTone = 'hammer';
-    } else if (!bannerText) {
-      bannerText = `HAMMER STONE — LAST ROCK OF END ${match.endNumber}`;
-      bannerSub = `${match.hammerTeam === TEAMS.PLAYER ? 'Scarlet' : 'Gold'} holds final shot advantage`;
-      bannerTone = 'hammer';
-    }
+    announcement = hammerCallout(match, announcement);
   }
-
-  if (bannerText) {
-    match.banner = {
-      text: bannerText,
-      subtext: bannerSub || '',
-      tone: bannerTone,
-      timer: 4.2,
-    };
-  }
-
+  if (announcement) match.banner = announcement;
   match.phase = 'aiming';
-
-  return {
-    endFinished: false,
-    endResult: null,
-    events,
-  };
+  return { endFinished: false, endResult: null, events };
 }
 
+// --- end / match conclusion ----------------------------------------------
+
+/**
+ * Score the end, rotate hammer (scoring team loses it; a blank end
+ * keeps it), and decide whether the match is over, tied into an extra
+ * end, or simply moving on.
+ */
 export function concludeEnd(match) {
   updateStoneZoneFlags(match.stones);
   const house = scoreHouse(match.stones);
-
   const scarletPts = house.winner === TEAMS.PLAYER ? house.points : 0;
   const goldPts = house.winner === TEAMS.RIVAL ? house.points : 0;
-
   match.scores[TEAMS.PLAYER] += scarletPts;
   match.scores[TEAMS.RIVAL] += goldPts;
 
-  // Hammer transfer: scoring team loses hammer; blank end retains hammer.
-  let nextHammer = match.hammerTeam;
-  if (house.winner === TEAMS.PLAYER) nextHammer = TEAMS.RIVAL;
-  else if (house.winner === TEAMS.RIVAL) nextHammer = TEAMS.PLAYER;
-
-  const endRecord = {
+  const hammerNext = house.winner ? otherTeam(house.winner) : match.hammerTeam;
+  const record = {
     endNumber: match.endNumber,
     scarlet: scarletPts,
     gold: goldPts,
     winner: house.winner,
     points: house.points,
-    hammerNext: nextHammer,
+    hammerNext,
     ranked: house.ranked,
     scoringStones: house.scoringStones,
     wasSteal: house.winner !== null && house.winner !== match.hammerTeam,
   };
+  match.endScores.push(record);
+  match.lastEndResult = record;
+  match.hammerTeam = hammerNext;
 
-  match.endScores.push(endRecord);
-  match.lastEndResult = endRecord;
-  match.hammerTeam = nextHammer;
-
-  const reachedRegulationEnd = match.endNumber >= match.totalEnds;
+  const regulationDone = match.endNumber >= match.totalEnds;
   const tied = match.scores[TEAMS.PLAYER] === match.scores[TEAMS.RIVAL];
-  const canPlayExtraEnd =
-    reachedRegulationEnd &&
-    tied &&
-    match.endNumber < RULES_CONFIG.ENDS_PER_MATCH + RULES_CONFIG.MAX_EXTRA_ENDS;
+  const extraEndAvailable = regulationDone && tied
+    && match.endNumber < RULES_CONFIG.ENDS_PER_MATCH + RULES_CONFIG.MAX_EXTRA_ENDS;
 
-  if (reachedRegulationEnd && !canPlayExtraEnd) {
+  if (regulationDone && !extraEndAvailable) {
     match.phase = 'match_over';
-    if (match.scores[TEAMS.PLAYER] > match.scores[TEAMS.RIVAL]) {
-      match.matchWinner = TEAMS.PLAYER;
-      match.banner = {
-        text: `MATCH VICTORY ${match.scores[TEAMS.PLAYER]}–${match.scores[TEAMS.RIVAL]} — RINK CONQUERED!`,
-        subtext: `Defeated ${match.rink.skip.name} at ${match.rink.name}`,
-        tone: 'victory',
-        timer: 99,
-      };
-    } else if (match.scores[TEAMS.RIVAL] > match.scores[TEAMS.PLAYER]) {
-      match.matchWinner = TEAMS.RIVAL;
-      match.banner = {
-        text: `MATCH FINAL ${match.scores[TEAMS.PLAYER]}–${match.scores[TEAMS.RIVAL]} — RIVAL TAKES THE SHEET`,
-        subtext: `${match.rink.skip.name} mastered the currents — press R for a rematch`,
-        tone: 'warn',
-        timer: 99,
-      };
-    } else {
-      match.matchWinner = 'draw';
-      match.banner = {
-        text: `EXTRA END TIED ${match.scores[TEAMS.PLAYER]}–${match.scores[TEAMS.RIVAL]} — HONORS EVEN`,
-        subtext: 'Press R to replay the rink or L to pick your next sheet',
-        tone: 'hammer',
-        timer: 99,
-      };
-    }
+    match.banner = matchOverBanner(match);
   } else {
     match.phase = 'end_scored';
-    if (canPlayExtraEnd) {
-      match.isExtraEnd = true;
-    }
-    const hammerLabel = nextHammer === TEAMS.PLAYER ? 'HAMMER TO YOU' : 'HAMMER TO RIVAL';
-    if (house.winner === TEAMS.PLAYER) {
-      match.banner = {
-        text: `END ${match.endNumber} SCORED: +${scarletPts} SCARLET — ${hammerLabel}`,
-        subtext: endRecord.wasSteal
-          ? `Steal without hammer! Score now ${match.scores[TEAMS.PLAYER]}–${match.scores[TEAMS.RIVAL]}`
-          : `Scarlet takes ${scarletPts} · Score now ${match.scores[TEAMS.PLAYER]}–${match.scores[TEAMS.RIVAL]}`,
-        tone: 'victory',
-        timer: 99,
-      };
-    } else if (house.winner === TEAMS.RIVAL) {
-      match.banner = {
-        text: `END ${match.endNumber}: RIVAL +${goldPts} — ${hammerLabel}`,
-        subtext: endRecord.wasSteal
-          ? `Rival stole ${goldPts}! You earn hammer next end`
-          : `Gold scores ${goldPts} · You hold hammer in End ${match.endNumber + 1}`,
-        tone: 'warn',
-        timer: 99,
-      };
-    } else {
-      match.banner = {
-        text: `END ${match.endNumber} BLANKED (0–0) — ${hammerLabel}`,
-        subtext: 'No stones in the house · Hammer stays with current holder',
-        tone: 'hammer',
-        timer: 99,
-      };
-    }
+    if (extraEndAvailable) match.isExtraEnd = true;
+    match.banner = endScoredBanner(match, record, scarletPts, goldPts);
   }
-
-  return endRecord;
+  return record;
 }
 
+function matchOverBanner(match) {
+  const mine = match.scores[TEAMS.PLAYER];
+  const theirs = match.scores[TEAMS.RIVAL];
+  if (mine > theirs) {
+    match.matchWinner = TEAMS.PLAYER;
+    return banner(
+      `MATCH VICTORY ${mine}–${theirs} — RINK CONQUERED!`,
+      `Defeated ${match.rink.skip.name} at ${match.rink.name}`,
+      'victory',
+      99,
+    );
+  }
+  if (theirs > mine) {
+    match.matchWinner = TEAMS.RIVAL;
+    return banner(
+      `MATCH FINAL ${mine}–${theirs} — RIVAL TAKES THE SHEET`,
+      `${match.rink.skip.name} mastered the currents — press R for a rematch`,
+      'warn',
+      99,
+    );
+  }
+  match.matchWinner = 'draw';
+  return banner(
+    `EXTRA END TIED ${mine}–${theirs} — HONORS EVEN`,
+    'Press R to replay the rink or L to pick your next sheet',
+    'hammer',
+    99,
+  );
+}
+
+function endScoredBanner(match, record, scarletPts, goldPts) {
+  const hammerLabel = match.hammerTeam === TEAMS.PLAYER
+    ? 'HAMMER TO YOU'
+    : 'HAMMER TO RIVAL';
+  const scoreLine = `${match.scores[TEAMS.PLAYER]}–${match.scores[TEAMS.RIVAL]}`;
+  if (record.winner === TEAMS.PLAYER) {
+    return banner(
+      `END ${match.endNumber} SCORED: +${scarletPts} SCARLET — ${hammerLabel}`,
+      record.wasSteal
+        ? `Steal without hammer! Score now ${scoreLine}`
+        : `Scarlet takes ${scarletPts} · Score now ${scoreLine}`,
+      'victory',
+      99,
+    );
+  }
+  if (record.winner === TEAMS.RIVAL) {
+    return banner(
+      `END ${match.endNumber}: RIVAL +${goldPts} — ${hammerLabel}`,
+      record.wasSteal
+        ? `Rival stole ${goldPts}! You earn hammer next end`
+        : `Gold scores ${goldPts} · You hold hammer in End ${match.endNumber + 1}`,
+      'warn',
+      99,
+    );
+  }
+  return banner(
+    `END ${match.endNumber} BLANKED (0–0) — ${hammerLabel}`,
+    'No stones in the house · Hammer stays with current holder',
+    'hammer',
+    99,
+  );
+}
+
+/**
+ * Advance to the next end: fresh stones, faded (not erased) rivers,
+ * new ice profile. Returns false when the match is already over.
+ */
 export function startNextEnd(match) {
   if (match.phase === 'match_over') return false;
 
-  match.endNumber++;
+  match.endNumber += 1;
   if (match.endNumber > match.totalEnds) {
     match.totalEnds = match.endNumber;
     match.isExtraEnd = true;
   }
-
+  // Extra ends reuse the final end's profile rather than inventing one.
   const profileIdx = Math.min(RULES_CONFIG.ENDS_PER_MATCH, match.endNumber);
   match.endProfile = getEndProfile(match.rinkIndex, profileIdx);
   match.iceParams = getEffectiveIceParams(match.rink, match.endProfile);
@@ -474,24 +507,22 @@ export function startNextEnd(match) {
   match.stonesRemaining[TEAMS.RIVAL] = RULES_CONFIG.STONES_PER_TEAM;
   match.currentTeam = otherTeam(match.hammerTeam);
   match.stones = [];
-  // Rivers persist all end and fade slowly between ends!
   match.riverChannels = fadeRiverBetweenEnds(match.riverChannels);
   match.brushTrails = [];
   match.fgzSnapshot = null;
   match.lastEndResult = null;
   match.phase = 'aiming';
 
-  const hammerTag = match.hammerTeam === TEAMS.PLAYER ? 'YOU HOLD HAMMER' : 'RIVAL HOLDS HAMMER';
-  const extraPrefix = match.isExtraEnd ? 'EXTRA END' : `END ${match.endNumber} OF ${RULES_CONFIG.ENDS_PER_MATCH}`;
-  const residualNote =
-    match.riverChannels.length > 0
-      ? ` · ${match.riverChannels.length} faded channel${match.riverChannels.length > 1 ? 's' : ''} refreezing`
-      : ' · Fresh pebbled ice';
-  match.banner = {
-    text: `${extraPrefix} — ${hammerTag}`,
-    subtext: `${match.endProfile.title}${residualNote}`,
-    tone: match.isExtraEnd ? 'hammer' : 'river',
-    timer: 3.8,
-  };
+  const channels = match.riverChannels.length;
+  const residual = channels > 0
+    ? ` · ${channels} faded channel${channels > 1 ? 's' : ''} refreezing`
+    : ' · Fresh pebbled ice';
+  match.banner = banner(
+    `${match.isExtraEnd ? 'EXTRA END' : `END ${match.endNumber} OF ${RULES_CONFIG.ENDS_PER_MATCH}`}`
+      + ` — ${match.hammerTeam === TEAMS.PLAYER ? 'YOU HOLD HAMMER' : 'RIVAL HOLDS HAMMER'}`,
+    `${match.endProfile.title}${residual}`,
+    match.isExtraEnd ? 'hammer' : 'river',
+    3.8,
+  );
   return true;
 }

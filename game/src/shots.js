@@ -261,8 +261,10 @@ function buildCoverShot(seed) {
   const livePullM = Number(shooter.riverPullMeters.toFixed(1));
 
   match.phase = 'sliding';
+  // Honest banner: the stone is still mid-river and Gold holds shot
+  // rock, so claim the bend around the guards, not the button yet.
   match.banner = {
-    text: `THE RIVER PULLED IT ${livePullM.toFixed(1)}m — ON THE BUTTON!`,
+    text: `THE RIVER PULLED IT ${livePullM.toFixed(1)}m — AROUND THE GUARDS!`,
     subtext: 'Brooms carve low-friction meltwater that bends your stone around guards into the rings',
     tone: 'river',
     timer: 99,
@@ -656,7 +658,28 @@ function buildHouseShot(seed) {
     wasSteal: false,
   };
 
+  // Faded brush trails persist after sweeping: derive them from both
+  // river centerlines, offset toward one bank, so the house shot
+  // still shows the broom work that carved the channels.
   match.brushTrails = [];
+  for (const channel of match.riverChannels) {
+    const pts = channel.points || [];
+    for (let i = 0; i < pts.length; i += 2) {
+      const p = pts[i];
+      const bankOffset = (p.width || 2.4) * 0.3;
+      match.brushTrails.push({
+        stoneId: channel.id,
+        team: channel.team,
+        x: p.x - (p.uy || 0) * bankOffset,
+        y: p.y + (p.ux || 1) * bankOffset,
+        ux: p.ux || 1,
+        uy: p.uy || 0,
+        width: 1.4,
+        phase: i * 0.6,
+        alpha: 0.55,
+      });
+    }
+  }
   match.phase = 'end_scored';
   const f1 = houseResult.ranked[0] ? houseResult.ranked[0].feet.toFixed(1) : '0.3';
   const f2 = houseResult.ranked[1] ? houseResult.ranked[1].feet.toFixed(1) : '2.0';
@@ -826,9 +849,11 @@ function buildScoreShot(seed) {
   updateStoneZoneFlags(match.stones);
   match.brushTrails = [];
 
-  // Real physics trajectory prediction riding Scarlet's carved river straight onto the button!
-  const aimAngle = -0.24;
-  const weight = 0.13;
+  // Real physics trajectory prediction riding Scarlet's carved river
+  // straight onto the button, at honest DRAW weight (0.48) so the
+  // gauge agrees with the winning draw it is advertising.
+  const aimAngle = -0.34;
+  const weight = 0.48;
   const turn = 1;
   const preview = predictTrajectory({
     existingStones: match.stones,
@@ -912,7 +937,10 @@ function buildScoreShot(seed) {
     sweepPhase: 0,
     aimState: { angle: aimAngle, weight, turn },
     preview,
-    sweptPreview,
+    // No swept variant staged: at draw weight full sweeping would
+    // carry the stone through the house, so only the honest
+    // unswept river arc (plus dry baseline) is shown.
+    sweptPreview: null,
     dryPreview: preview.dryPath && preview.dryPath.length > 2 ? preview.dryPath : null,
     effects: {
       impacts: [],

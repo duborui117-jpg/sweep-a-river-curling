@@ -672,12 +672,12 @@ export function createHudRenderer() {
         roundRect(ctx, cx + cardW - tagW - 8, contentY + 10, tagW, 18, 4);
         ctx.fill();
         ctx.fillStyle = '#ffffff';
-        ctx.font = '800 9px "Trebuchet MS", system-ui, sans-serif';
+        ctx.font = '800 10.5px "Trebuchet MS", system-ui, sans-serif';
         ctx.fillText(tag, cx + cardW - tagW * 0.5 - 8, contentY + 19.5);
 
         const shortTitle = formatCardTitle(card.title);
         const titleMaxW = Math.max(50, cardW - 94);
-        fitFontText(ctx, shortTitle, titleMaxW, 13, 10, '900');
+        fitFontText(ctx, shortTitle, titleMaxW, 15, 11, '900');
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
         ctx.fillStyle = PALETTE.creamText;

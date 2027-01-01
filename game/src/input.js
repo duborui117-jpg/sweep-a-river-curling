@@ -1,322 +1,247 @@
-// Keyboard & Mouse Input Controller:
-// Handles sheet aiming, mouse-wheel & key weight adjustment, drag-to-adjust weight gauge,
-// A/D & arrow turn toggles, click/Space throw, hold-Space/Mouse sweeping,
-// 1-3 Decision Card selection, L rink drawer, M mute, R restart, and HUD hit-testing.
+// Player input: pointer aiming, weight gauge, keyboard calls.
+//
+// The controller owns no game state. It translates raw DOM events into
+// the callback vocabulary main.js supplies (aim, weight, turn, throw,
+// sweep, cards, rink drawer, mute, restart) and answers three questions
+// back: is sweep held, what is hovered, and reset/destroy for teardown.
+//
+// Priority on a click, highest first: HUD hit regions (gauge, cards,
+// buttons) → close an open rink drawer → advance a finished phase →
+// hold-to-sweep while a stone slides → aim-and-throw on the sheet.
+// That ordering is what keeps a click on a card from also throwing.
 
 import { SHEET } from './config.js';
 
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+
+// Keys whose browser default (scrolling) must never fire mid-game.
+const SWALLOW_DEFAULT = new Set([
+  'Space',
+  'ArrowUp',
+  'ArrowDown',
+  'ArrowLeft',
+  'ArrowRight',
+]);
+
+// Held-key auto-repeat only drives the continuous adjustments.
+const REPEAT_ACTIONS = {
+  KeyW: (cb) => cb.onWeightDelta(0.018),
+  KeyS: (cb) => cb.onWeightDelta(-0.018),
+  ArrowUp: (cb) => cb.onAimDelta(-0.014),
+  ArrowDown: (cb) => cb.onAimDelta(0.014),
+};
+
+// Card slots by key code, top row and numpad alike.
+const CARD_KEYS = {
+  Digit1: 1,
+  Numpad1: 1,
+  Digit2: 2,
+  Numpad2: 2,
+  Digit3: 3,
+  Numpad3: 3,
+};
+
 export function createInputController(canvas, callbacks) {
-  const state = {
-    mouseX: 0,
-    mouseY: 0,
-    pointerOnSheet: false,
-    mouseDown: false,
-    draggingGauge: false,
-    sweepHeldMouse: false,
-    sweepHeldKey: false,
-    keysDown: new Set(),
-    hoveredTarget: null,
-  };
+  const pointer = { x: 0, y: 0, onSheet: false, down: false };
+  let draggingGauge = false;
+  let sweepFromMouse = false;
+  let sweepFromKey = false;
+  let hovered = null;
+  const keysDown = new Set();
 
-  function getCanvasCoords(evt) {
-    const rect = canvas.getBoundingClientRect();
-    return {
-      x: evt.clientX - rect.left,
-      y: evt.clientY - rect.top,
-    };
-  }
-
-  function hitTest(x, y, regions) {
+  // HUD regions are registered back-to-front; the last one containing
+  // the point is the topmost, so scan in reverse.
+  function regionAt(x, y) {
+    const regions = callbacks.getInteractiveRegions();
     if (!regions) return null;
-    for (let i = regions.length - 1; i >= 0; i--) {
+    for (let i = regions.length - 1; i >= 0; i -= 1) {
       const r = regions[i];
-      if (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) {
-        return r;
-      }
+      if (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) return r;
     }
     return null;
   }
 
-  function updateAimFromPoint(x, y) {
+  function canvasPoint(evt) {
+    const rect = canvas.getBoundingClientRect();
+    pointer.x = evt.clientX - rect.left;
+    pointer.y = evt.clientY - rect.top;
+    return pointer;
+  }
+
+  /**
+   * Convert a canvas point into an aim angle from the hack. Points a
+   * little outside the sheet vertically still count (forgiving edges),
+   * but horizontally the pointer must be over the ice.
+   */
+  function aimAt(x, y) {
     const layout = callbacks.getLayout();
     if (!layout) return;
-    if (
-      y >= layout.sheetY - 18 &&
-      y <= layout.sheetY + layout.sheetH + 18 &&
-      x >= layout.sheetX &&
-      x <= layout.sheetX + layout.sheetW
-    ) {
-      state.pointerOnSheet = true;
-      const wx = layout.screenToWorldX(x);
-      const wy = layout.screenToWorldY(y);
-      const dx = Math.max(4.5, wx - SHEET.HACK_X);
-      const dy = wy - SHEET.CENTER_Y;
-      const angle = Math.max(
-        SHEET.MIN_AIM_ANGLE,
-        Math.min(SHEET.MAX_AIM_ANGLE, Math.atan2(dy, dx))
-      );
-      callbacks.onAimChange(angle, wx, wy);
-    } else {
-      state.pointerOnSheet = false;
-    }
+    const withinX = x >= layout.sheetX && x <= layout.sheetX + layout.sheetW;
+    const withinY =
+      y >= layout.sheetY - 18 && y <= layout.sheetY + layout.sheetH + 18;
+    pointer.onSheet = withinX && withinY;
+    if (!pointer.onSheet) return;
+
+    const worldX = layout.screenToWorldX(x);
+    const worldY = layout.screenToWorldY(y);
+    // Never aim backwards: the run from hack to target is floored.
+    const run = Math.max(4.5, worldX - SHEET.HACK_X);
+    const angle = clamp(
+      Math.atan2(worldY - SHEET.CENTER_Y, run),
+      SHEET.MIN_AIM_ANGLE,
+      SHEET.MAX_AIM_ANGLE,
+    );
+    callbacks.onAimChange(angle, worldX, worldY);
   }
 
-  function updateGaugeFromX(x, gaugeRect) {
+  function gaugeToWeight(x, gaugeRect) {
     if (!gaugeRect) return;
-    const norm = Math.max(0.05, Math.min(1.0, (x - gaugeRect.x) / Math.max(1, gaugeRect.w)));
-    callbacks.onWeightSet(norm);
+    const fraction = (x - gaugeRect.x) / Math.max(1, gaugeRect.w);
+    callbacks.onWeightSet(clamp(fraction, 0.05, 1));
   }
+
+  // What each HUD region does when clicked. Returning true means the
+  // click is consumed; the gauge additionally starts a drag.
+  const regionActions = {
+    weight_gauge: (hit, x) => {
+      draggingGauge = true;
+      gaugeToWeight(x, hit);
+    },
+    turn_in: () => callbacks.onTurnSet(1),
+    turn_out: () => callbacks.onTurnSet(-1),
+    card: (hit) => callbacks.onSelectCard(hit.slot),
+    toggle_rinks: () => callbacks.onToggleRinks(),
+    select_rink: (hit) => callbacks.onSelectRink(hit.rinkIndex),
+    close_rinks: () => callbacks.onCloseRinks(),
+    toggle_mute: () => callbacks.onToggleMute(),
+    restart: (hit, x, evt) => callbacks.onRestart(evt.shiftKey),
+    next_end: () => callbacks.onConfirmAdvance(),
+    throw_btn: () => {
+      if (callbacks.canAim()) callbacks.onThrow();
+    },
+  };
 
   function onPointerMove(evt) {
-    const { x, y } = getCanvasCoords(evt);
-    state.mouseX = x;
-    state.mouseY = y;
-
-    const regions = callbacks.getInteractiveRegions();
-    const hit = hitTest(x, y, regions);
-    state.hoveredTarget = hit;
-    canvas.style.cursor = hit
+    const { x, y } = canvasPoint(evt);
+    hovered = regionAt(x, y);
+    canvas.style.cursor = hovered
       ? 'pointer'
-      : callbacks.canAim() && state.pointerOnSheet
+      : callbacks.canAim() && pointer.onSheet
         ? 'crosshair'
         : 'default';
 
-    if (state.draggingGauge) {
-      const gauge = regions.find((r) => r.type === 'weight_gauge');
-      updateGaugeFromX(x, gauge);
+    if (draggingGauge) {
+      const gauge = callbacks
+        .getInteractiveRegions()
+        .find((r) => r.type === 'weight_gauge');
+      gaugeToWeight(x, gauge);
       return;
     }
-
-    if (callbacks.canAim() && !callbacks.isDrawerOpen() && !hit) {
-      updateAimFromPoint(x, y);
+    if (callbacks.canAim() && !callbacks.isDrawerOpen() && !hovered) {
+      aimAt(x, y);
     }
   }
 
   function onPointerDown(evt) {
-    if (evt.button !== 0) return;
+    if (evt.button !== 0) return; // left button only
     callbacks.onFirstInteraction();
-    const { x, y } = getCanvasCoords(evt);
-    state.mouseX = x;
-    state.mouseY = y;
-    state.mouseDown = true;
+    const { x, y } = canvasPoint(evt);
+    pointer.down = true;
 
-    const regions = callbacks.getInteractiveRegions();
-    const hit = hitTest(x, y, regions);
-
-    if (hit) {
-      if (hit.type === 'weight_gauge') {
-        state.draggingGauge = true;
-        updateGaugeFromX(x, hit);
-        return;
-      }
-      if (hit.type === 'turn_in') {
-        callbacks.onTurnSet(1);
-        return;
-      }
-      if (hit.type === 'turn_out') {
-        callbacks.onTurnSet(-1);
-        return;
-      }
-      if (hit.type === 'card') {
-        callbacks.onSelectCard(hit.slot);
-        return;
-      }
-      if (hit.type === 'toggle_rinks') {
-        callbacks.onToggleRinks();
-        return;
-      }
-      if (hit.type === 'select_rink') {
-        callbacks.onSelectRink(hit.rinkIndex);
-        return;
-      }
-      if (hit.type === 'close_rinks') {
-        callbacks.onCloseRinks();
-        return;
-      }
-      if (hit.type === 'toggle_mute') {
-        callbacks.onToggleMute();
-        return;
-      }
-      if (hit.type === 'restart') {
-        callbacks.onRestart(evt.shiftKey);
-        return;
-      }
-      if (hit.type === 'next_end') {
-        callbacks.onConfirmAdvance();
-        return;
-      }
-      if (hit.type === 'throw_btn') {
-        if (callbacks.canAim()) callbacks.onThrow();
-        return;
-      }
+    const hit = regionAt(x, y);
+    if (hit && regionActions[hit.type]) {
+      regionActions[hit.type](hit, x, evt);
+      return;
     }
-
-    // If rink drawer is open and clicked outside it, close drawer.
     if (callbacks.isDrawerOpen()) {
       callbacks.onCloseRinks();
-      return;
-    }
-
-    // If end scored or match over, clicking sheet advances.
-    if (callbacks.canAdvancePhase()) {
+    } else if (callbacks.canAdvancePhase()) {
       callbacks.onConfirmAdvance();
-      return;
-    }
-
-    // If stone is sliding (player's stone), holding mouse activates sweeping!
-    if (callbacks.canSweep()) {
-      state.sweepHeldMouse = true;
-      return;
-    }
-
-    // Otherwise if aiming on the sheet, update aim and throw!
-    if (callbacks.canAim()) {
-      updateAimFromPoint(x, y);
-      if (state.pointerOnSheet) {
-        callbacks.onThrow();
-      }
+    } else if (callbacks.canSweep()) {
+      sweepFromMouse = true; // hold to sweep until pointerup
+    } else if (callbacks.canAim()) {
+      aimAt(x, y);
+      if (pointer.onSheet) callbacks.onThrow();
     }
   }
 
   function onPointerUp() {
-    state.mouseDown = false;
-    state.draggingGauge = false;
-    state.sweepHeldMouse = false;
+    pointer.down = false;
+    draggingGauge = false;
+    sweepFromMouse = false;
   }
 
   function onWheel(evt) {
     evt.preventDefault();
     callbacks.onFirstInteraction();
     if (!callbacks.canAim() || callbacks.isDrawerOpen()) return;
-    const delta = evt.deltaY < 0 ? 0.035 : -0.035;
-    callbacks.onWeightDelta(delta);
+    callbacks.onWeightDelta(evt.deltaY < 0 ? 0.035 : -0.035);
   }
 
   function onKeyDown(evt) {
     callbacks.onFirstInteraction();
-    const code = evt.code;
-    if (
-      code === 'Space' ||
-      code === 'ArrowUp' ||
-      code === 'ArrowDown' ||
-      code === 'ArrowLeft' ||
-      code === 'ArrowRight'
-    ) {
-      evt.preventDefault();
-    }
+    const { code } = evt;
+    if (SWALLOW_DEFAULT.has(code)) evt.preventDefault();
 
     if (evt.repeat) {
-      // Allow holding W/S or ArrowUp/Down for smooth continuous weight/aim.
-      if (code === 'KeyW') callbacks.onWeightDelta(0.018);
-      if (code === 'KeyS') callbacks.onWeightDelta(-0.018);
-      if (code === 'ArrowUp') callbacks.onAimDelta(-0.014);
-      if (code === 'ArrowDown') callbacks.onAimDelta(0.014);
+      REPEAT_ACTIONS[code]?.(callbacks);
       return;
     }
+    keysDown.add(code);
 
-    state.keysDown.add(code);
-
-    if (code === 'KeyM') {
-      callbacks.onToggleMute();
-      return;
-    }
-    if (code === 'KeyL') {
-      callbacks.onToggleRinks();
-      return;
-    }
+    // Global keys work even with the drawer open.
+    if (code === 'KeyM') return callbacks.onToggleMute();
+    if (code === 'KeyL') return callbacks.onToggleRinks();
     if (code === 'Escape' && callbacks.isDrawerOpen()) {
-      callbacks.onCloseRinks();
-      return;
+      return callbacks.onCloseRinks();
     }
-    if (code === 'KeyR') {
-      callbacks.onRestart(evt.shiftKey);
-      return;
-    }
+    if (code === 'KeyR') return callbacks.onRestart(evt.shiftKey);
+    if (callbacks.isDrawerOpen()) return undefined;
 
-    if (callbacks.isDrawerOpen()) return;
-
-    if (code === 'Digit1' || code === 'Numpad1') {
-      callbacks.onSelectCard(1);
-      return;
-    }
-    if (code === 'Digit2' || code === 'Numpad2') {
-      callbacks.onSelectCard(2);
-      return;
-    }
-    if (code === 'Digit3' || code === 'Numpad3') {
-      callbacks.onSelectCard(3);
-      return;
-    }
-
-    if (code === 'KeyA' || code === 'ArrowLeft') {
-      callbacks.onTurnSet(-1);
-      return;
-    }
-    if (code === 'KeyD' || code === 'ArrowRight') {
-      callbacks.onTurnSet(1);
-      return;
-    }
-    if (code === 'KeyW') {
-      callbacks.onWeightDelta(0.03);
-      return;
-    }
-    if (code === 'KeyS') {
-      callbacks.onWeightDelta(-0.03);
-      return;
-    }
-    if (code === 'ArrowUp') {
-      callbacks.onAimDelta(-0.018);
-      return;
-    }
-    if (code === 'ArrowDown') {
-      callbacks.onAimDelta(0.018);
-      return;
-    }
+    if (code in CARD_KEYS) return callbacks.onSelectCard(CARD_KEYS[code]);
+    if (code === 'KeyA' || code === 'ArrowLeft') return callbacks.onTurnSet(-1);
+    if (code === 'KeyD' || code === 'ArrowRight') return callbacks.onTurnSet(1);
+    if (code === 'KeyW') return callbacks.onWeightDelta(0.03);
+    if (code === 'KeyS') return callbacks.onWeightDelta(-0.03);
+    if (code === 'ArrowUp') return callbacks.onAimDelta(-0.018);
+    if (code === 'ArrowDown') return callbacks.onAimDelta(0.018);
 
     if (code === 'Space' || code === 'Enter') {
-      if (callbacks.canAdvancePhase()) {
-        callbacks.onConfirmAdvance();
-      } else if (callbacks.canSweep()) {
-        state.sweepHeldKey = true;
-      } else if (callbacks.canAim()) {
-        callbacks.onThrow();
-      }
+      if (callbacks.canAdvancePhase()) callbacks.onConfirmAdvance();
+      else if (callbacks.canSweep()) sweepFromKey = true;
+      else if (callbacks.canAim()) callbacks.onThrow();
     }
+    return undefined;
   }
 
   function onKeyUp(evt) {
-    const code = evt.code;
-    state.keysDown.delete(code);
-    if (code === 'Space' || code === 'Enter') {
-      state.sweepHeldKey = false;
-    }
+    keysDown.delete(evt.code);
+    if (evt.code === 'Space' || evt.code === 'Enter') sweepFromKey = false;
   }
 
-  canvas.addEventListener('pointermove', onPointerMove);
-  canvas.addEventListener('pointerdown', onPointerDown);
-  window.addEventListener('pointerup', onPointerUp);
-  canvas.addEventListener('wheel', onWheel, { passive: false });
-  window.addEventListener('keydown', onKeyDown);
-  window.addEventListener('keyup', onKeyUp);
+  const bindings = [
+    [canvas, 'pointermove', onPointerMove],
+    [canvas, 'pointerdown', onPointerDown],
+    [window, 'pointerup', onPointerUp],
+    [canvas, 'wheel', onWheel, { passive: false }],
+    [window, 'keydown', onKeyDown],
+    [window, 'keyup', onKeyUp],
+  ];
+  for (const [target, type, handler, options] of bindings) {
+    target.addEventListener(type, handler, options);
+  }
 
   return {
-    isSweepingHeld() {
-      return state.sweepHeldMouse || state.sweepHeldKey;
-    },
-    getHoveredTarget() {
-      return state.hoveredTarget;
-    },
+    isSweepingHeld: () => sweepFromMouse || sweepFromKey,
+    getHoveredTarget: () => hovered,
     resetSweep() {
-      state.sweepHeldMouse = false;
-      state.sweepHeldKey = false;
+      sweepFromMouse = false;
+      sweepFromKey = false;
     },
     destroy() {
-      canvas.removeEventListener('pointermove', onPointerMove);
-      canvas.removeEventListener('pointerdown', onPointerDown);
-      window.removeEventListener('pointerup', onPointerUp);
-      canvas.removeEventListener('wheel', onWheel);
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('keyup', onKeyUp);
+      for (const [target, type, handler] of bindings) {
+        target.removeEventListener(type, handler);
+      }
     },
   };
 }
