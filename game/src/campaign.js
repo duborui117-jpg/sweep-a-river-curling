@@ -1,89 +1,11 @@
-// The 12-rink meltwater tour.
-//
-// The title law promises 12 rinks, 96 ends, and 1,536 river bends, so
-// this module genuinely generates all of them: every rink carries its
-// 8 ends, and every end carries one bend record per throw (16), each
-// with its own seeded melt modifier, bend bias, archetype, and grain
-// seed. Generation is fully deterministic from the master seed — the
-// same tour on every load, for every player.
-//
-// Rink identity (venue, ice character, rival skip) is authored data in
-// the table below; per-end and per-throw variation is derived from
-// forked RNG streams so adding a rink never reshuffles the others.
+// Deterministic 12-rink, 96-end, 1,536-river-bend tour generator.
 
 import { RULES_CONFIG } from './config.js';
 import { createRng } from './rng.js';
 
-// One row per rink:
-// [slug, name, city, region, elevationM, iceTag,
-//  iceSpeed, curlStrength, meltRate, riverPullScale, difficulty,
-//  boardPrimary, boardAccent, iceTint, pennant[3],
-//  skip: [name, title, personality, aggression, accuracy,
-//         sweepSkill, guardBias, motto]]
-const RINK_ROWS = [
-  ['harbor-pebble', 'HARBOR PEBBLE HALL', 'Halifax', 'Nova Scotia', 28, 'GENTLE MELT',
-    0.94, 0.92, 0.96, 0.96, 0.24, '#112e45', '#e0ab43', '#edf4f7',
-    ['#112e45', '#cc2432', '#e8d7b2'],
-    ['Callum MacLeod', 'Harbor Master', 'architect', 0.36, 0.58, 0.56, 0.56,
-      'Carve a clean channel early and ride the meltwater all end.']],
-  ['pinecrest-barn', 'PINECREST TIMBER RINK', 'Thunder Bay', 'Ontario', 185, 'DEEP CHANNEL',
-    1.04, 0.98, 1.02, 1.02, 0.32, '#163830', '#e0ab43', '#eef4f1',
-    ['#163830', '#e0ab43', '#f2e8d5'],
-    ['Maren Solberg', 'River Tactician', 'riverbuilder', 0.42, 0.64, 0.64, 0.68,
-      'Plant a guard and bend a deep blue S-curve straight around it.']],
-  ['thistle-bay', 'THISTLE BAY GRANITE', 'Inverness', 'Highlands', 42, 'SWINGING CURRENT',
-    0.96, 1.14, 1.04, 1.08, 0.40, '#1f254a', '#e0a63a', '#ebf2f7',
-    ['#1f254a', '#b83b4d', '#e8d8b0'],
-    ['Fiona Kerr', 'Highland Swinger', 'surgeon', 0.48, 0.70, 0.70, 0.54,
-      'Dry ice barely turns — sweep a river bend and watch it hook home.']],
-  ['copper-kettle', 'COPPER KETTLE CLUB', 'Duluth', 'Minnesota', 210, 'FAST RAPIDS',
-    0.88, 0.92, 1.06, 1.04, 0.48, '#42231e', '#e2a13b', '#f0f3f5',
-    ['#42231e', '#e2a13b', '#d5e0e5'],
-    ['Garrett Halvorsen', 'Superior Striker', 'brawler', 0.78, 0.73, 0.70, 0.34,
-      'Ride their own meltwater straight into a takeout and clear the house.']],
-  ['silver-birch', 'SILVER BIRCH PAVILION', 'Saskatoon', 'Saskatchewan', 482, 'CRISP THAW',
-    0.92, 1.06, 1.06, 1.10, 0.56, '#133248', '#d69738', '#ecf3f7',
-    ['#133248', '#d69738', '#eef2f3'],
-    ['Tessa Lindholm', 'Prairie Freeze Specialist', 'surgeon', 0.54, 0.77, 0.76, 0.58,
-      'Use the last meter of river pull to freeze dead onto the button.']],
-  ['fjordhall-ice', 'FJORDHALL ICE ARENA', 'Tromsø', 'Norway', 16, 'FJORD CURRENT',
-    0.95, 1.12, 1.14, 1.16, 0.64, '#0e2a40', '#58b8eb', '#e7f2f8',
-    ['#0e2a40', '#d6454d', '#b8deed'],
-    ['Henrik Nygaard', 'Fjord Riverwright', 'riverbuilder', 0.50, 0.80, 0.82, 0.70,
-      'Two competing rivers cross here — pick the wrong bank and drift wide.']],
-  ['alpine-chimney', 'ALPINE SPRING HALL', 'Gstaad', 'Switzerland', 1050, 'GLACIAL STREAM',
-    0.86, 1.16, 1.08, 1.12, 0.70, '#301d2b', '#e2b14a', '#eef4f8',
-    ['#8c2332', '#f0eee8', '#1b354a'],
-    ['Nadine Keller', 'Precision Hydrologist', 'architect', 0.56, 0.84, 0.84, 0.56,
-      'Every millimeter of meltwater pull is measured before I leave the hack.']],
-  ['sapporo-lantern', 'LANTERN RIDGE RINK', 'Asahikawa', 'Hokkaido', 112, 'SILK MELT',
-    0.90, 1.20, 1.12, 1.18, 0.76, '#16263c', '#df5b48', '#ecf3f8',
-    ['#16263c', '#df5b48', '#f2e8d4'],
-    ['Kenji Morimoto', 'S-Bend Master', 'gambler', 0.66, 0.86, 0.88, 0.52,
-      'Carve the first bend early, then let the tail current whip past the guards.']],
-  ['granite-foundry', 'GRANITE FOUNDRY FORUM', 'Aberdeen', 'Scotland', 35, 'TORRENT ICE',
-    0.88, 1.10, 1.10, 1.14, 0.82, '#222d38', '#db9630', '#eaf1f5',
-    ['#222d38', '#c73a42', '#db9630'],
-    ['Alistair Baird', 'Quarry Cannon', 'brawler', 0.84, 0.88, 0.84, 0.42,
-      'High-speed granite riding a curved river clears doubles nobody expects.']],
-  ['boreal-vault', 'BOREAL CASCADE ARENA', 'Oulu', 'Finland', 14, 'DEEP MEANDER',
-    0.94, 1.16, 1.16, 1.22, 0.88, '#0d2940', '#e2b546', '#e6f2f8',
-    ['#0d2940', '#f2f5f7', '#4bb3e8'],
-    ['Ilona Väisänen', 'Meander Queen', 'riverbuilder', 0.60, 0.90, 0.90, 0.70,
-      'By stone ten the ice is a river delta — read the currents or wash out.']],
-  ['glacier-crest', 'GLACIER CREST COLISEUM', 'Banff', 'Alberta', 1383, 'RAZOR STREAM',
-    0.84, 1.22, 1.14, 1.20, 0.93, '#122f44', '#e0aa3a', '#eaf3f8',
-    ['#a82834', '#e0aa3a', '#122f44'],
-    ['Declan Tremblay', 'Summit Champion', 'icemaster', 0.72, 0.93, 0.93, 0.58,
-      'Keen altitude ice plus meltwater pull means zero room for a lazy line.']],
-  ['svalbard-crown', 'MELTWATER GRAND PAVILION', 'Longyearbyen', 'Svalbard', 24, 'GRAND CURRENT',
-    0.86, 1.20, 1.18, 1.25, 0.98, '#0b2033', '#eab949', '#e6f1f8',
-    ['#0b2033', '#d93242', '#eab949'],
-    ['Sigrid Lindkvist', 'Current Sovereign', 'icemaster', 0.76, 0.96, 0.95, 0.64,
-      'Twelve rinks led to this sheet. Carve the winning river or yield the crown.']],
-];
+const DEFAULT_TOUR_SEED = 20261228;
 
-const END_TITLES = [
+const END_CHAPTERS = [
   'Fresh Pebble Opener',
   'First Melt Channels',
   'Cross-Current Midgame',
@@ -94,114 +16,179 @@ const END_TITLES = [
   'Final Hammer Current',
 ];
 
-const BEND_ARCHETYPES = ['s-meander', 'inside-hook', 'bank-sweep', 'pin-sluice'];
+const CHANNEL_ARCHETYPES = [
+  's-meander',
+  'inside-hook',
+  'bank-sweep',
+  'pin-sluice',
+];
 
-/** Expand one compact table row into the named rink blueprint. */
-function blueprintFromRow(row) {
-  const [
-    slug, name, city, region, elevationM, iceTag,
-    iceSpeed, curlStrength, meltRate, riverPullScale, difficulty,
-    boardPrimary, boardAccent, iceTint, pennant, skipRow,
-  ] = row;
-  const [skipName, title, personality, aggression, accuracy,
-    sweepSkill, guardBias, motto] = skipRow;
+function defineRink(venue, ice, palette, skip) {
   return {
-    slug,
-    name,
-    city,
-    region,
-    elevationM,
-    iceTag,
-    iceSpeed,
-    curlStrength,
-    meltRate,
-    riverPullScale,
-    difficulty,
-    boardPrimary,
-    boardAccent,
-    iceTint,
-    pennant,
-    skip: {
-      name: skipName,
-      title,
-      personality,
-      aggression,
-      accuracy,
-      sweepSkill,
-      guardBias,
-      motto,
-    },
+    slug: venue.slug,
+    name: venue.name,
+    city: venue.city,
+    region: venue.region,
+    elevationM: venue.elevationM,
+    iceTag: ice.tag,
+    iceSpeed: ice.speed,
+    curlStrength: ice.curl,
+    meltRate: ice.melt,
+    riverPullScale: ice.pull,
+    difficulty: ice.difficulty,
+    boardPrimary: palette.primary,
+    boardAccent: palette.accent,
+    iceTint: palette.tint,
+    pennant: palette.pennant,
+    skip,
   };
 }
 
-const round3 = (v) => Number(v.toFixed(3));
+const TOUR_VENUES = [
+  defineRink(
+    { slug: 'harbor-pebble', name: 'HARBOR PEBBLE HALL', city: 'Halifax', region: 'Nova Scotia', elevationM: 28 },
+    { tag: 'GENTLE MELT', speed: 0.94, curl: 0.92, melt: 0.96, pull: 0.96, difficulty: 0.24 },
+    { primary: '#112e45', accent: '#e0ab43', tint: '#edf4f7', pennant: ['#112e45', '#cc2432', '#e8d7b2'] },
+    { name: 'Callum MacLeod', title: 'Harbor Master', personality: 'architect', aggression: 0.36, accuracy: 0.58, sweepSkill: 0.56, guardBias: 0.56, motto: 'Carve a clean channel early and ride the meltwater all end.' },
+  ),
+  defineRink(
+    { slug: 'pinecrest-barn', name: 'PINECREST TIMBER RINK', city: 'Thunder Bay', region: 'Ontario', elevationM: 185 },
+    { tag: 'DEEP CHANNEL', speed: 1.04, curl: 0.98, melt: 1.02, pull: 1.02, difficulty: 0.32 },
+    { primary: '#163830', accent: '#e0ab43', tint: '#eef4f1', pennant: ['#163830', '#e0ab43', '#f2e8d5'] },
+    { name: 'Maren Solberg', title: 'River Tactician', personality: 'riverbuilder', aggression: 0.42, accuracy: 0.64, sweepSkill: 0.64, guardBias: 0.68, motto: 'Plant a guard and bend a deep blue S-curve straight around it.' },
+  ),
+  defineRink(
+    { slug: 'thistle-bay', name: 'THISTLE BAY GRANITE', city: 'Inverness', region: 'Highlands', elevationM: 42 },
+    { tag: 'SWINGING CURRENT', speed: 0.96, curl: 1.14, melt: 1.04, pull: 1.08, difficulty: 0.40 },
+    { primary: '#1f254a', accent: '#e0a63a', tint: '#ebf2f7', pennant: ['#1f254a', '#b83b4d', '#e8d8b0'] },
+    { name: 'Fiona Kerr', title: 'Highland Swinger', personality: 'surgeon', aggression: 0.48, accuracy: 0.70, sweepSkill: 0.70, guardBias: 0.54, motto: 'Dry ice barely turns — sweep a river bend and watch it hook home.' },
+  ),
+  defineRink(
+    { slug: 'copper-kettle', name: 'COPPER KETTLE CLUB', city: 'Duluth', region: 'Minnesota', elevationM: 210 },
+    { tag: 'FAST RAPIDS', speed: 0.88, curl: 0.92, melt: 1.06, pull: 1.04, difficulty: 0.48 },
+    { primary: '#42231e', accent: '#e2a13b', tint: '#f0f3f5', pennant: ['#42231e', '#e2a13b', '#d5e0e5'] },
+    { name: 'Garrett Halvorsen', title: 'Superior Striker', personality: 'brawler', aggression: 0.78, accuracy: 0.73, sweepSkill: 0.70, guardBias: 0.34, motto: 'Ride their own meltwater straight into a takeout and clear the house.' },
+  ),
+  defineRink(
+    { slug: 'silver-birch', name: 'SILVER BIRCH PAVILION', city: 'Saskatoon', region: 'Saskatchewan', elevationM: 482 },
+    { tag: 'CRISP THAW', speed: 0.92, curl: 1.06, melt: 1.06, pull: 1.10, difficulty: 0.56 },
+    { primary: '#133248', accent: '#d69738', tint: '#ecf3f7', pennant: ['#133248', '#d69738', '#eef2f3'] },
+    { name: 'Tessa Lindholm', title: 'Prairie Freeze Specialist', personality: 'surgeon', aggression: 0.54, accuracy: 0.77, sweepSkill: 0.76, guardBias: 0.58, motto: 'Use the last meter of river pull to freeze dead onto the button.' },
+  ),
+  defineRink(
+    { slug: 'fjordhall-ice', name: 'FJORDHALL ICE ARENA', city: 'Tromsø', region: 'Norway', elevationM: 16 },
+    { tag: 'FJORD CURRENT', speed: 0.95, curl: 1.12, melt: 1.14, pull: 1.16, difficulty: 0.64 },
+    { primary: '#0e2a40', accent: '#58b8eb', tint: '#e7f2f8', pennant: ['#0e2a40', '#d6454d', '#b8deed'] },
+    { name: 'Henrik Nygaard', title: 'Fjord Riverwright', personality: 'riverbuilder', aggression: 0.50, accuracy: 0.80, sweepSkill: 0.82, guardBias: 0.70, motto: 'Two competing rivers cross here — pick the wrong bank and drift wide.' },
+  ),
+  defineRink(
+    { slug: 'alpine-chimney', name: 'ALPINE SPRING HALL', city: 'Gstaad', region: 'Switzerland', elevationM: 1050 },
+    { tag: 'GLACIAL STREAM', speed: 0.86, curl: 1.16, melt: 1.08, pull: 1.12, difficulty: 0.70 },
+    { primary: '#301d2b', accent: '#e2b14a', tint: '#eef4f8', pennant: ['#8c2332', '#f0eee8', '#1b354a'] },
+    { name: 'Nadine Keller', title: 'Precision Hydrologist', personality: 'architect', aggression: 0.56, accuracy: 0.84, sweepSkill: 0.84, guardBias: 0.56, motto: 'Every millimeter of meltwater pull is measured before I leave the hack.' },
+  ),
+  defineRink(
+    { slug: 'sapporo-lantern', name: 'LANTERN RIDGE RINK', city: 'Asahikawa', region: 'Hokkaido', elevationM: 112 },
+    { tag: 'SILK MELT', speed: 0.90, curl: 1.20, melt: 1.12, pull: 1.18, difficulty: 0.76 },
+    { primary: '#16263c', accent: '#df5b48', tint: '#ecf3f8', pennant: ['#16263c', '#df5b48', '#f2e8d4'] },
+    { name: 'Kenji Morimoto', title: 'S-Bend Master', personality: 'gambler', aggression: 0.66, accuracy: 0.86, sweepSkill: 0.88, guardBias: 0.52, motto: 'Carve the first bend early, then let the tail current whip past the guards.' },
+  ),
+  defineRink(
+    { slug: 'granite-foundry', name: 'GRANITE FOUNDRY FORUM', city: 'Aberdeen', region: 'Scotland', elevationM: 35 },
+    { tag: 'TORRENT ICE', speed: 0.88, curl: 1.10, melt: 1.10, pull: 1.14, difficulty: 0.82 },
+    { primary: '#222d38', accent: '#db9630', tint: '#eaf1f5', pennant: ['#222d38', '#c73a42', '#db9630'] },
+    { name: 'Alistair Baird', title: 'Quarry Cannon', personality: 'brawler', aggression: 0.84, accuracy: 0.88, sweepSkill: 0.84, guardBias: 0.42, motto: 'High-speed granite riding a curved river clears doubles nobody expects.' },
+  ),
+  defineRink(
+    { slug: 'boreal-vault', name: 'BOREAL CASCADE ARENA', city: 'Oulu', region: 'Finland', elevationM: 14 },
+    { tag: 'DEEP MEANDER', speed: 0.94, curl: 1.16, melt: 1.16, pull: 1.22, difficulty: 0.88 },
+    { primary: '#0d2940', accent: '#e2b546', tint: '#e6f2f8', pennant: ['#0d2940', '#f2f5f7', '#4bb3e8'] },
+    { name: 'Ilona Väisänen', title: 'Meander Queen', personality: 'riverbuilder', aggression: 0.60, accuracy: 0.90, sweepSkill: 0.90, guardBias: 0.70, motto: 'By stone ten the ice is a river delta — read the currents or wash out.' },
+  ),
+  defineRink(
+    { slug: 'glacier-crest', name: 'GLACIER CREST COLISEUM', city: 'Banff', region: 'Alberta', elevationM: 1383 },
+    { tag: 'RAZOR STREAM', speed: 0.84, curl: 1.22, melt: 1.14, pull: 1.20, difficulty: 0.93 },
+    { primary: '#122f44', accent: '#e0aa3a', tint: '#eaf3f8', pennant: ['#a82834', '#e0aa3a', '#122f44'] },
+    { name: 'Declan Tremblay', title: 'Summit Champion', personality: 'icemaster', aggression: 0.72, accuracy: 0.93, sweepSkill: 0.93, guardBias: 0.58, motto: 'Keen altitude ice plus meltwater pull means zero room for a lazy line.' },
+  ),
+  defineRink(
+    { slug: 'svalbard-crown', name: 'MELTWATER GRAND PAVILION', city: 'Longyearbyen', region: 'Svalbard', elevationM: 24 },
+    { tag: 'GRAND CURRENT', speed: 0.86, curl: 1.20, melt: 1.18, pull: 1.25, difficulty: 0.98 },
+    { primary: '#0b2033', accent: '#eab949', tint: '#e6f1f8', pennant: ['#0b2033', '#d93242', '#eab949'] },
+    { name: 'Sigrid Lindkvist', title: 'Current Sovereign', personality: 'icemaster', aggression: 0.76, accuracy: 0.96, sweepSkill: 0.95, guardBias: 0.64, motto: 'Twelve rinks led to this sheet. Carve the winning river or yield the crown.' },
+  ),
+];
 
-/**
- * Build one end: its ice-condition drift plus the 16 river-bend
- * records (one per throw). Bend records are also appended to the
- * tour-wide table the caller passes in.
- */
-function buildEnd({ rinkIndex, endIndex, endRng, bendTable }) {
+function quantize3(num) {
+  return Number(num.toFixed(3));
+}
+
+function generateBendRecords(rinkIndex, endIndex, globalIndex, endRng) {
+  const bends = [];
+  for (let throwIndex = 0; throwIndex < RULES_CONFIG.THROWS_PER_END; throwIndex++) {
+    const stream = endRng.fork(`bend-${throwIndex}`);
+    bends.push({
+      bendIndex: globalIndex * RULES_CONFIG.THROWS_PER_END + throwIndex,
+      rinkIndex,
+      endIndex,
+      throwIndex,
+      meltMod: quantize3(stream.range(0.95, 1.07)),
+      bendBias: quantize3(stream.range(-0.18, 0.18)),
+      archetype: stream.pick(CHANNEL_ARCHETYPES),
+      grainSeed: stream.int(1000, 999999),
+    });
+  }
+  return bends;
+}
+
+function generateEndProfile(rinkIndex, endIndex, endRng) {
   const globalIndex = rinkIndex * RULES_CONFIG.ENDS_PER_MATCH + endIndex;
-  // Pebble wears and humidity rises as an end sequence progresses;
-  // the seeded jitter keeps neighbouring ends from feeling identical.
-  const end = {
+  const pebbleWear = quantize3(0.97 + endIndex * 0.008 + endRng.range(-0.02, 0.02));
+  const curlShift = quantize3(1 + endRng.range(-0.04, 0.04));
+  const meltHumidity = quantize3(0.96 + endIndex * 0.012 + endRng.range(-0.02, 0.03));
+  const riverBends = generateBendRecords(rinkIndex, endIndex, globalIndex, endRng);
+
+  return {
     globalIndex,
     rinkIndex,
     endNumber: endIndex + 1,
-    title: END_TITLES[endIndex],
-    pebbleWear: round3(0.97 + endIndex * 0.008 + endRng.range(-0.02, 0.02)),
-    curlShift: round3(1 + endRng.range(-0.04, 0.04)),
-    meltHumidity: round3(0.96 + endIndex * 0.012 + endRng.range(-0.02, 0.03)),
-    riverBends: [],
+    title: END_CHAPTERS[endIndex],
+    pebbleWear,
+    curlShift,
+    meltHumidity,
+    riverBends,
   };
-
-  for (let t = 0; t < RULES_CONFIG.THROWS_PER_END; t += 1) {
-    const bendRng = endRng.fork(`bend-${t}`);
-    const bend = {
-      bendIndex: globalIndex * RULES_CONFIG.THROWS_PER_END + t,
-      rinkIndex,
-      endIndex,
-      throwIndex: t,
-      meltMod: round3(bendRng.range(0.95, 1.07)),
-      bendBias: round3(bendRng.range(-0.18, 0.18)),
-      archetype: bendRng.pick(BEND_ARCHETYPES),
-      grainSeed: bendRng.int(1000, 999999),
-    };
-    end.riverBends.push(bend);
-    bendTable.push(bend);
-  }
-  return end;
 }
 
-/** Generate the full tour from a master seed. */
-export function generateCampaign(masterSeed = 20261228) {
-  const master = createRng(masterSeed);
-  const riverBendTable = [];
+/** Build the complete 12-rink campaign structure from a master seed. */
+export function generateCampaign(masterSeed = DEFAULT_TOUR_SEED) {
+  const rootRng = createRng(masterSeed);
   const allEnds = [];
+  const riverBendTable = [];
+  const rinks = [];
 
-  const rinks = RINK_ROWS.map((row, rinkIndex) => {
-    const blueprint = blueprintFromRow(row);
-    const rinkRng = master.fork(`rink-${rinkIndex}-${blueprint.slug}`);
+  for (let rinkIndex = 0; rinkIndex < TOUR_VENUES.length; rinkIndex++) {
+    const spec = TOUR_VENUES[rinkIndex];
+    const rinkRng = rootRng.fork(`rink-${rinkIndex}-${spec.slug}`);
     const ends = [];
-    for (let e = 0; e < RULES_CONFIG.ENDS_PER_MATCH; e += 1) {
-      const end = buildEnd({
-        rinkIndex,
-        endIndex: e,
-        endRng: rinkRng.fork(`end-${e}`),
-        bendTable: riverBendTable,
-      });
-      ends.push(end);
-      allEnds.push(end);
+
+    for (let endIndex = 0; endIndex < RULES_CONFIG.ENDS_PER_MATCH; endIndex++) {
+      const endProfile = generateEndProfile(rinkIndex, endIndex, rinkRng.fork(`end-${endIndex}`));
+      ends.push(endProfile);
+      allEnds.push(endProfile);
+      for (const bend of endProfile.riverBends) {
+        riverBendTable.push(bend);
+      }
     }
-    return {
+
+    rinks.push({
       id: rinkIndex,
       number: rinkIndex + 1,
-      ...blueprint,
+      ...spec,
       seed: rinkRng.int(1, 999999),
       ends,
-    };
-  });
+    });
+  }
 
   return {
     rinks,
@@ -215,20 +202,21 @@ export function generateCampaign(masterSeed = 20261228) {
   };
 }
 
-/** The tour as shipped; generated once at module load. */
-export const CAMPAIGN = generateCampaign(20261228);
+export const CAMPAIGN = generateCampaign(DEFAULT_TOUR_SEED);
 
-const clampIndex = (index, length) =>
-  Math.max(0, Math.min(length - 1, Math.floor(index)));
-
-/** Rink by index, clamped into range. */
-export function getRink(index) {
-  return CAMPAIGN.rinks[clampIndex(index, CAMPAIGN.rinks.length)];
+function boundIndex(raw, size) {
+  const floored = Math.floor(raw);
+  if (floored < 0) return 0;
+  return floored >= size ? size - 1 : floored;
 }
 
-/** End profile by 1-based end number, clamped into range. */
+/** Retrieve a campaign rink by 0-based index (clamped). */
+export function getRink(index) {
+  return CAMPAIGN.rinks[boundIndex(index, CAMPAIGN.rinks.length)];
+}
+
+/** Retrieve an end profile for a rink by 1-based end number (clamped). */
 export function getEndProfile(rinkIndex, endNumber) {
   const rink = getRink(rinkIndex);
-  const idx = Math.max(0, Math.min(rink.ends.length - 1, endNumber - 1));
-  return rink.ends[idx];
+  return rink.ends[boundIndex(endNumber - 1, rink.ends.length)];
 }
